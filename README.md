@@ -43,3 +43,4 @@ A deliberate design choice in `project.py` was implementing each secret scanner 
 ```bash
 python project.py
 When prompted, enter the path to the local Git repository you wish to audit.
+👻
