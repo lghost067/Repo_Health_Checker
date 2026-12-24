@@ -1,3 +1,47 @@
+# Repo Health Checker GUI
+
+A desktop window for [franklinannan001's Repo Health Checker](https://github.com/franklinannan001/repo_health_checker). The original checker does all the work; this fork adds the window (`gui.py`).
+
+![The window showing a scanned project, with status cards and a list of possible secrets](screenshot.png)
+
+## Run the GUI
+
+You need Python 3.12 or newer. First, get the code:
+
+```bash
+git clone https://github.com/lghost067/Repo_Health_Checker
+cd Repo_Health_Checker
+```
+
+**Windows**
+
+```bash
+py -m pip install -r requirements-gui.txt
+py gui.py
+```
+
+**Ubuntu or WSL**
+
+```bash
+sudo apt install python3-venv python3-tk
+python3 -m venv ~/rhc-env
+source ~/rhc-env/bin/activate
+pip install -r requirements-gui.txt
+python gui.py
+```
+
+Next time, you only need the `source` line and `python gui.py`.
+
+**Mac**
+
+Follow the Ubuntu steps without the `sudo apt` line. If `tkinter` is missing, install Python from [python.org](https://www.python.org/downloads/).
+
+Then choose a folder that's a Git repository and press **Scan**. Only `.py` files are checked for secrets, and installed packages are ignored.
+
+The original README, which covers the terminal version, is below.
+
+---
+
 # REPO HEALTH CHECKER
 #### Video Demo:  https://youtu.be/QZKXyaOw_RY
 #### Description:
