@@ -12,9 +12,10 @@ if sys.version_info < (3, 12):
     sys.exit("Repo Health Checker needs Python 3.12 or newer.")
 
 import inspect
-import queue
+import multiprocessing
 import re
-import threading
+import signal
+import time
 from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
@@ -43,6 +44,15 @@ SECRET_CHECKS = [
     if name.startswith("check_")
 ]
 
+# Seconds one check may spend on one file. Some patterns take practically forever
+# on very long lines, so past this the check is skipped for that file.
+CHECK_TIME_LIMIT = 5
+
+# Folders of installed packages rather than the repository's own code. Virtual
+# environments are recognised by their marker files, whatever they are called.
+PACKAGE_FOLDERS = {"site-packages", "node_modules", ".tox", ".nox"}
+ENVIRONMENT_MARKERS = ("pyvenv.cfg", "conda-meta")
+
 
 @dataclass
 class Finding:
@@ -57,8 +67,10 @@ class Report:
     readme_lines: int | None = None
     ignore_rules: list[str] | None = None
     files_scanned: int = 0
+    files_ignored: int = 0
     findings: list[Finding] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
+    timed_out: list[str] = field(default_factory=list)
 
 
 def parse_finding(file, message):
@@ -70,36 +82,157 @@ def parse_finding(file, message):
     return Finding(file, 0, message)
 
 
-def scan(folder, on_progress=lambda done, total: None):
-    """Run every check in project.py on a folder and return a Report"""
+def own_python_files(repo):
+    """Return the repository's own Python files, and how many others were ignored"""
+    ignored_folders = {repo: False}
+
+    def is_ignored(folder):
+        if folder not in ignored_folders:
+            ignored_folders[folder] = (
+                is_ignored(folder.parent)
+                or folder.name in PACKAGE_FOLDERS
+                or any((folder / marker).exists() for marker in ENVIRONMENT_MARKERS)
+            )
+        return ignored_folders[folder]
+
+    files = sorted(project.get_python_files(repo))
+    own = [file for file in files if not is_ignored(file.parent)]
+    return own, len(files) - len(own)
+
+
+def inspect_repo(folder):
+    """Do the quick checks and return a Report and the files to scan for secrets"""
     repo = project.get_path(folder)
     report = Report(is_git=project.validate_git_repo(repo))
     if not report.is_git:
-        return report
+        return report, []
 
     if project.check_readme(repo):
         report.readme_lines = project.readme_length(repo)
     if project.check_gitignore(repo):
         lines = [line.strip() for line in project.gitignore_files(repo)]
         report.ignore_rules = [l for l in lines if l and not l.startswith("#")]
+    files, report.files_ignored = own_python_files(repo)
+    return report, files
 
-    files = sorted(project.get_python_files(repo))
-    for done, file in enumerate(files, start=1):
-        name = str(file.relative_to(repo))
-        try:
-            found = [
-                parse_finding(name, message)
-                for check in SECRET_CHECKS
-                for message in check(file)
-                if message is not None
-            ]
-        except OSError:
-            report.unreadable.append(name)
-        else:
-            report.files_scanned += 1
-            report.findings += sorted(found, key=lambda f: (f.line, f.label))
-        on_progress(done, len(files))
-    return report
+
+def scan_process(pipe, folder, files, start):
+    """Run in a separate process: send the results of every check from start on"""
+    # Ctrl+C is for the window, which stops this process itself.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        if files is None:
+            report, files = inspect_repo(folder)
+            pipe.send(("repo", (report, files)))
+        pipe.send(("ready", None))
+        for step in range(start, len(files) * len(SECRET_CHECKS)):
+            file, check = split_step(files, step)
+            try:
+                messages = [m for m in check(file) if m is not None]
+            except OSError:
+                messages = None
+            pipe.send(("checked", messages))
+        pipe.send(("done", None))
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # The window was closed.
+    except Exception as error:
+        message = str(error).strip().removeprefix(">>>").strip()
+        pipe.send(("error", message or type(error).__name__))
+
+
+def split_step(files, step):
+    """A step is one check on one file"""
+    file, check = divmod(step, len(SECRET_CHECKS))
+    return files[file], SECRET_CHECKS[check]
+
+
+class Scan:
+    """A scan in its own process, so that a stuck check can be stopped.
+
+    A thread isn't enough: Python can't do anything else while it matches a
+    pattern, so one slow match would freeze the window as well.
+    """
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.files = None
+        self.report = None
+        self.error = None
+        self.finished = False
+        self.step = 0
+        self._start_process()
+
+    def _start_process(self):
+        context = multiprocessing.get_context("spawn")
+        self.pipe, child_pipe = context.Pipe(duplex=False)
+        self.process = context.Process(
+            target=scan_process,
+            args=(child_pipe, self.folder, self.files, self.step),
+            daemon=True,
+        )
+        self.process.start()
+        child_pipe.close()
+        self.check_started = None  # Not timing until the process is ready.
+
+    def stop(self):
+        self.finished = True
+        self.process.kill()
+        self.process.join()
+        self.pipe.close()
+
+    def poll(self):
+        """Handle what the process has sent, for a moment. Call until finished."""
+        pause = time.monotonic() + 0.03
+        while self.pipe.poll():
+            try:
+                self._handle(*self.pipe.recv())
+            except EOFError:
+                self.error = "The scan stopped unexpectedly."
+                self.finished = True
+            if self.finished:
+                self.stop()
+                return
+            if time.monotonic() > pause:
+                return
+        if (
+            self.check_started is not None
+            and time.monotonic() - self.check_started > CHECK_TIME_LIMIT
+        ):
+            self._skip_stuck_check()
+
+    def _handle(self, kind, value):
+        self.check_started = time.monotonic()
+        if kind == "repo":
+            self.report, self.files = value
+            self.check_started = None
+        elif kind == "checked":
+            self._add_result(value)
+        elif kind == "error":
+            self.error = value
+            self.finished = True
+        elif kind == "done":
+            self.report.files_scanned = len(self.files) - len(self.report.unreadable)
+            self.report.findings.sort(key=lambda f: (f.file, f.line, f.label))
+            self.finished = True
+
+    def _add_result(self, messages):
+        file, _ = split_step(self.files, self.step)
+        name = str(file.relative_to(self.folder))
+        if messages is not None:
+            self.report.findings += [parse_finding(name, m) for m in messages]
+        elif name not in self.report.unreadable:
+            self.report.unreadable.append(name)
+        self.step += 1
+
+    def _skip_stuck_check(self):
+        self.process.kill()
+        self.process.join()
+        self.pipe.close()
+        file, check = split_step(self.files, self.step)
+        what = check.__name__.removeprefix("check_").replace("_", " ")
+        self.report.timed_out.append(f"{file.relative_to(self.folder)} ({what})")
+        self.step += 1
+        self._start_process()
 
 
 def plural(count, word):
@@ -126,7 +259,7 @@ class App(ctk.CTk):
         self.title("Repo Health Checker")
         self.geometry("860x640")
         self.minsize(640, 480)
-        self.events = queue.Queue()
+        self.scan = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
@@ -265,42 +398,28 @@ class App(ctk.CTk):
         self.write(self.rules_box, [])
         self.say("Scanning…")
         self.set_busy(True)
-        # Scan off the main thread so a big repository doesn't freeze the window.
-        threading.Thread(target=self._work, args=(typed,), daemon=True).start()
-        self.after(50, self._check_events)
+        self.scan = Scan(Path(typed).expanduser())
+        self.after(50, self._check_scan)
 
-    def _work(self, typed):
-        # Runs on the scan thread: talk to the window through the queue only.
-        try:
-            report = scan(
-                Path(typed).expanduser(),
-                lambda done, total: self.events.put(("progress", (done, total))),
-            )
-        except Exception as error:
-            message = str(error).strip().removeprefix(">>>").strip()
-            self.events.put(("error", message or type(error).__name__))
-        else:
-            self.events.put(("done", report))
-
-    def _check_events(self):
-        progress = None
-        while True:
-            try:
-                kind, value = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "progress":
-                progress = value
-                continue
-            self.set_busy(False)
-            if kind == "done":
-                self.show_report(value)
-            else:
-                self.show_error(value)
+    def _check_scan(self):
+        scan = self.scan
+        scan.poll()
+        if not scan.finished:
+            if scan.files:
+                done = scan.step // len(SECRET_CHECKS)
+                self.say(f"Scanning… {done:,} of {plural(len(scan.files), 'file')}")
+            self.after(50, self._check_scan)
             return
-        if progress:
-            self.say(f"Scanning… {progress[0]:,} of {plural(progress[1], 'file')}")
-        self.after(50, self._check_events)
+        self.set_busy(False)
+        if scan.error:
+            self.show_error(scan.error)
+        else:
+            self.show_report(scan.report)
+
+    def destroy(self):
+        if self.scan and not self.scan.finished:
+            self.scan.stop()
+        super().destroy()
 
     def show_error(self, message):
         for card in self.cards:
@@ -333,13 +452,15 @@ class App(ctk.CTk):
         self._show_findings(report)
 
     def _show_findings(self, report):
-        scanned = plural(report.files_scanned, "Python file")
+        scanned = f"Scanned {plural(report.files_scanned, 'Python file')}"
+        if report.files_ignored:
+            scanned += f", ignored {report.files_ignored:,} from installed packages"
         parts = []
         if report.findings:
             files = len({finding.file for finding in report.findings})
             self.say(
                 f"{plural(len(report.findings), 'possible secret')} in "
-                f"{plural(files, 'file')}. Scanned {scanned}.",
+                f"{plural(files, 'file')}. {scanned}.",
                 AMBER,
             )
             for file, group in groupby(report.findings, key=lambda f: f.file):
@@ -353,10 +474,14 @@ class App(ctk.CTk):
                 ("These are pattern matches, so check each one yourself.\n", "muted")
             )
         elif report.files_scanned:
-            self.say(f"No secret patterns found. Scanned {scanned}.", GREEN)
+            self.say(
+                f"No secret patterns found. {scanned}.",
+                AMBER if report.timed_out else GREEN,
+            )
             parts.append(("Nothing found. Only .py files are scanned.\n", "muted"))
         elif not report.unreadable:
-            self.say("No Python files to scan in this repository.")
+            ignored = f" {scanned}." if report.files_ignored else ""
+            self.say(f"No Python files of its own in this repository.{ignored}")
             parts.append(("Only .py files are scanned for secrets.\n", "muted"))
         else:
             self.say("None of the Python files could be read.", RED)
@@ -364,9 +489,15 @@ class App(ctk.CTk):
         if report.unreadable:
             parts.append(("\nCould not read:\n", "file"))
             parts += [(f"  {name}\n", "") for name in report.unreadable]
+        if report.timed_out:
+            parts.append(("\nSkipped, took too long to check:\n", "file"))
+            parts += [(f"  {name}\n", "") for name in report.timed_out]
         self.write(self.secrets_box, parts)
 
 
 if __name__ == "__main__":
     ctk.set_appearance_mode("dark")
-    App().mainloop()
+    try:
+        App().mainloop()
+    except KeyboardInterrupt:
+        pass
