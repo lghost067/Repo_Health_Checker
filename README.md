@@ -37,10 +37,10 @@ The test file verifies all 20 helper and scanning functions defined in `project.
 
 ### Design Choices & Usage
 
-A deliberate design choice in `project.py` was implementing each secret scanner as a Python generator using `yield` rather than returning lists. This keeps memory usage minimal when scanning large repositories and allows `main()` to iterate uniformly over a list of check functions. Additionally, because Python 3.12+ permits reusing double quotes inside f-strings (used in the banner header in `main()`), Python 3.12 or newer is recommended.
+A deliberate design choice in `project.py` was implementing each secret scanner as a Python generator using `yield` rather than returning lists. This keeps memory usage minimal when scanning large repositories and allows `main()` to iterate uniformly over a list of check functions. Additionally, because Python 3.12+ permits reusing double quotes inside f-strings (used in the banner header in `main()`), Python 3.12 or newer is recommended.👻
 
 #### Running the Program
 ```bash
 python project.py
 When prompted, enter the path to the local Git repository you wish to audit.
-👻
+
